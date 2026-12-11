@@ -8,19 +8,33 @@ struct Config: Codable, Equatable {
     var hubEndpoint = ""
     var caURL = ""
     var caAppIDURI = ""
+    /// The Entra tenant to sign in to. Not in config.yml, so a change needs no Install….
+    var tenantID = ""
 
-    var isComplete: Bool { ![nameserver, dnsDomain, lighthouse, hubEndpoint, caURL, caAppIDURI].contains("") }
+    private static var fields: [WritableKeyPath<Config, String>] { [\.nameserver, \.dnsDomain, \.lighthouse, \.hubEndpoint, \.caURL, \.caAppIDURI, \.tenantID] }
+
+    var isComplete: Bool { !Self.fields.contains { self[keyPath: $0].isEmpty } }
 
     /// Each value without leading or trailing whitespace, and the domain in lowercase: a pasted space or tab breaks
     /// config.yml, and the reload daemon accepts only a lowercase domain.
     var trimmed: Config {
         var copy = self
-        for field: WritableKeyPath<Config, String> in [\.nameserver, \.dnsDomain, \.lighthouse, \.hubEndpoint, \.caURL, \.caAppIDURI] {
+        for field in Self.fields {
             copy[keyPath: field] = copy[keyPath: field].trimmingCharacters(in: .whitespacesAndNewlines)
         }
         copy.dnsDomain = copy.dnsDomain.lowercased()
         return copy
     }
+
+    /// A missing key is empty, so a config.json from an older version still loads.
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let value = { (key: CodingKeys) in try values.decodeIfPresent(String.self, forKey: key) ?? "" }
+        (nameserver, dnsDomain, lighthouse, hubEndpoint) = try (value(.nameserver), value(.dnsDomain), value(.lighthouse), value(.hubEndpoint))
+        (caURL, caAppIDURI, tenantID) = try (value(.caURL), value(.caAppIDURI), value(.tenantID))
+    }
+
+    init() {}
 
     static let file = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".config/ltrfnet/config.json")
 

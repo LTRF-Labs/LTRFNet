@@ -8,12 +8,14 @@ import ServiceManagement
 /// needs Install… again. The daemon se.ltrf.ltrfnet.nebula runs Nebula while the file `enabled` exists. The daemon
 /// se.ltrf.ltrfnet.reload sees each file that the app writes or removes there, writes /etc/resolver/<domain> from
 /// `domain` and `nameserver`, and makes Nebula reload (SIGHUP) or stop (SIGTERM).
-/// The 8-hour certificate is renewed with the developer's az login when 4 hours or less are left.
+/// The 8-hour certificate is renewed with an Entra token when 4 hours or less are left. The refresh token is kept in
+/// `refresh-token`; when it is missing or Entra refuses it, the menu shows Sign in….
 @MainActor @Observable
 final class Tunnel {
     static let directory = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Application Support/LTRFNet")
     private static let installedConfig = "/Library/Application Support/LTRFNet/config.yml"
     private static let enabledFile = directory.appending(path: "enabled")
+    private static let refreshTokenFile = directory.appending(path: "refresh-token")
     private static let renewBefore: TimeInterval = 4 * 3600
     private static let nebulaCert = Bundle.main.url(forAuxiliaryExecutable: "nebula-cert")!.path
 
@@ -22,6 +24,8 @@ final class Tunnel {
     private(set) var enabled = false
     private(set) var expires: Date?
     private(set) var problem: String?
+    private(set) var signedIn = FileManager.default.fileExists(atPath: refreshTokenFile.path)
+    private var signInTask: Task<Void, Never>?
 
     var status: String {
         if let problem { return problem }
@@ -106,6 +110,31 @@ final class Tunnel {
             }
     }
 
+    /// Opens the Entra sign-in page in the browser, then renews the certificate at once. A new click replaces a
+    /// sign-in that still waits.
+    func signIn() async {
+        signInTask?.cancel()
+        let task = Task {
+            do {
+                try await writeFiles()
+                let entra = Entra(tenant: config.tenantID, resource: config.caAppIDURI)
+                try store(await entra.signIn { url in Task { @MainActor in NSWorkspace.shared.open(url) } })
+                try await renew(force: true)
+                problem = nil
+            } catch is CancellationError {
+            } catch {
+                problem = error.localizedDescription
+            }
+        }
+        signInTask = task
+        await task.value
+    }
+
+    func signOut() {
+        try? FileManager.default.removeItem(at: Self.refreshTokenFile)
+        signedIn = false
+    }
+
     /// Reads config.json again, writes Nebula's files and renews the certificate now.
     func renewNow() async {
         await attempt {
@@ -144,13 +173,8 @@ final class Tunnel {
 
     private func renew(force: Bool) async throws {
         if !force, let expires, expires.timeIntervalSinceNow > Self.renewBefore { return }
-        let token: String
-        do {
-            token = try await shell("az", "account", "get-access-token", "--resource", config.caAppIDURI, "--query", "accessToken", "--output", "tsv")
-        } catch {
-            throw Failure("Run az login")
-        }
-        // https only: the request carries the az token.
+        let token = try await accessToken()
+        // https only: the request carries the Entra token.
         guard let url = URL(string: config.caURL), url.scheme == "https" else { throw Failure("CA URL must start with https://") }
         var request = URLRequest(url: url.appending(path: "sign"), timeoutInterval: 60)
         request.httpMethod = "POST"
@@ -167,6 +191,32 @@ final class Tunnel {
         try write(issued.ca, to: "ca.crt")
         try write(issued.certificate, to: "host.crt")
         expires = try await readExpiry()
+    }
+
+    /// A new access token from the stored refresh token. Never opens the browser: the timer calls this too.
+    private func accessToken() async throws -> String {
+        guard let refreshToken = try? String(contentsOf: Self.refreshTokenFile, encoding: .utf8) else {
+            signedIn = false
+            throw Failure("Sign in to get a certificate")
+        }
+        do {
+            let tokens = try await Entra(tenant: config.tenantID, resource: config.caAppIDURI).refresh(refreshToken)
+            try store(tokens)
+            return tokens.access_token
+        } catch let error as Entra.SignInRequired {
+            signOut()
+            throw error
+        }
+    }
+
+    /// Keeps the new refresh token (yours only); Entra may send none, then the old one stays.
+    private func store(_ tokens: Entra.Tokens) throws {
+        if let refreshToken = tokens.refresh_token {
+            try FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try Data(refreshToken.utf8).write(to: Self.refreshTokenFile, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: Self.refreshTokenFile.path)
+        }
+        signedIn = FileManager.default.fileExists(atPath: Self.refreshTokenFile.path)
     }
 
     private func readExpiry() async throws -> Date? {
@@ -191,15 +241,13 @@ struct Failure: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
-/// Runs a command with Homebrew on PATH (an app from Finder gets only /usr/bin:/bin:/usr/sbin:/sbin) and returns its output.
+/// Runs a command and returns its output.
 nonisolated func shell(_ arguments: String...) async throws -> String {
     try await Task.detached {
         let process = Process()
         let output = Pipe(), errors = Pipe()
         process.executableURL = URL(filePath: "/usr/bin/env")
         process.arguments = arguments
-        process.environment = ProcessInfo.processInfo.environment.merging(
-            ["PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"]) { $1 }
         process.standardOutput = output
         process.standardError = errors
         try process.run()
