@@ -29,6 +29,9 @@ struct MenuView: View {
             Button("Install…") { Task { await tunnel.install() } }
         }
         Text(tunnel.status)
+        if !tunnel.signedIn {
+            Button("Sign in…") { Task { await tunnel.signIn() } }
+        }
         Button("Renew Now") { Task { await tunnel.renewNow() } }
         Divider()
         Button("Settings…") {
@@ -36,6 +39,9 @@ struct MenuView: View {
             NSApp.activate()
         }
         .keyboardShortcut(",")
+        if tunnel.signedIn {
+            Button("Sign Out") { tunnel.signOut() }
+        }
         if tunnel.installed {
             Button("Uninstall…") { tunnel.uninstall() }
         }

@@ -14,6 +14,7 @@ struct SettingsView: View {
             TextField("Hub endpoint", text: $draft.hubEndpoint)
             TextField("CA URL", text: $draft.caURL)
             TextField("CA app ID URI", text: $draft.caAppIDURI)
+            TextField("Entra tenant ID", text: $draft.tenantID)
             HStack {
                 Button("Reset to Defaults") { draft = Config() }
                 Button("Open config.json") { NSWorkspace.shared.open(Config.file) }
